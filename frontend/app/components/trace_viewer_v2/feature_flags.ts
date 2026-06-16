@@ -27,6 +27,13 @@ const FEATURE_FLAGS = {
     description: 'Enable snapping to event boundaries and selected ranges.',
     default: false,
   },
+  'enable_hide_tracks': {
+    name: 'Enable Track Hiding',
+    description:
+      'Enable the option to hide processes/threads and display ' +
+      'Processes and Hidden dropdown sections in Trace Viewer V2.',
+    default: false,
+  },
 } as const;
 
 /**
