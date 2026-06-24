@@ -86,6 +86,7 @@ class MockTimeline : public Timeline {
     return FindFirstVisibleAncestorIndex(start_idx);
   }
   const std::vector<bool>& CallGroupVisible() const { return group_visible(); }
+  const std::vector<Pixel>& CallGroupOffsets() const { return group_offsets(); }
 
  private:
   void SetupDefaultMockBehavior() {
@@ -3020,6 +3021,8 @@ class TestTimeline : public Timeline {
   using Timeline::Pan;
   using Timeline::Zoom;
   using Timeline::Scroll;
+  using Timeline::group_visible;
+  using Timeline::group_offsets;
 };
 
 using RealTimelineImGuiFixture = TimelineImGuiTestFixture<TestTimeline>;
@@ -7018,6 +7021,135 @@ TEST_F(MockTimelineImGuiFixture,
   // Grandchild A (2) is hidden under Child A (1), queried on it must return
   // Child A (1)
   EXPECT_EQ(timeline_.CallFindFirstVisibleAncestorIndex(2), 1);
+}
+
+TEST_F(MockTimelineImGuiFixture, HideProcessTrack_FeatureFlagToggle) {
+  FlameChartTimelineData data;
+  data.events_by_level.resize(5);
+
+  // Group 0: Process A (nesting_level = 0, name = "Process A", start_level = 0)
+  data.groups.push_back({
+      .type = Group::Type::kFlame,
+      .name = "Process A",
+      .start_level = 0,
+      .nesting_level = 0,
+      .expanded = true,
+  });
+
+  // Group 1: Thread A1 (nesting_level = 1, name = "Thread A1", start_level = 0)
+  data.groups.push_back({
+      .type = Group::Type::kFlame,
+      .name = "Thread A1",
+      .start_level = 0,
+      .nesting_level = 1,
+      .expanded = true,
+  });
+
+  // Group 2: Thread A2 (nesting_level = 1, name = "Thread A2", start_level = 1)
+  data.groups.push_back({
+      .type = Group::Type::kFlame,
+      .name = "Thread A2",
+      .start_level = 1,
+      .nesting_level = 1,
+      .expanded = true,
+  });
+
+  // Group 3: Process B (nesting_level = 0, name = "Process B", start_level = 2)
+  data.groups.push_back({
+      .type = Group::Type::kFlame,
+      .name = "Process B",
+      .start_level = 2,
+      .nesting_level = 0,
+      .expanded = true,
+  });
+
+  // Group 4: Thread B1 (nesting_level = 1, name = "Thread B1", start_level = 2)
+  data.groups.push_back({
+      .type = Group::Type::kFlame,
+      .name = "Thread B1",
+      .start_level = 2,
+      .nesting_level = 1,
+      .expanded = true,
+  });
+
+  // Set the data on timeline.
+  timeline_.SetTimelineData(data);
+
+  // 1. Hide "Process A". First, test with feature flag ENABLED.
+  timeline_.set_is_hide_tracks_enabled_for_test(true);
+  timeline_.HideTrack("Process A");
+
+  // Verify group visibility for this state.
+  ASSERT_EQ(timeline_.CallGroupVisible().size(), 5);
+  EXPECT_FALSE(timeline_.CallGroupVisible()[0]);  // Process A hidden
+  // Thread A1 hidden (child of hidden Process A)
+  EXPECT_FALSE(timeline_.CallGroupVisible()[1]);
+  // Thread A2 hidden (child of hidden Process A)
+  EXPECT_FALSE(timeline_.CallGroupVisible()[2]);
+  EXPECT_TRUE(timeline_.CallGroupVisible()[3]);   // Process B visible
+  EXPECT_TRUE(timeline_.CallGroupVisible()[4]);   // Thread B1 visible
+
+  // Verify group offsets: because Process A & its children disappear,
+  // Process B and Thread B1 shift under the "All" section.
+  ASSERT_EQ(timeline_.CallGroupOffsets().size(), 6);
+  // Process B starts at 62.0f.
+  EXPECT_EQ(timeline_.CallGroupOffsets()[3], 62.0f);
+  // Thread B1 starts at 116.0f.
+  EXPECT_EQ(timeline_.CallGroupOffsets()[4], 116.0f);
+
+  // Hidden groups A, A1, A2 should all be at index Y = 32.0f.
+  EXPECT_EQ(timeline_.CallGroupOffsets()[0], 32.0f);
+  EXPECT_EQ(timeline_.CallGroupOffsets()[1], 32.0f);
+  EXPECT_EQ(timeline_.CallGroupOffsets()[2], 32.0f);
+
+  // 2. Now disable the feature flag. Hiding should be ignored and
+  // all tracks should reappear.
+  timeline_.set_is_hide_tracks_enabled_for_test(false);
+  timeline_.UpdateLevelPositions(timeline_.timeline_data());
+
+  EXPECT_TRUE(timeline_.CallGroupVisible()[0]);  // Process A visible again
+  EXPECT_TRUE(timeline_.CallGroupVisible()[1]);  // Thread A1 visible again
+  EXPECT_TRUE(timeline_.CallGroupVisible()[2]);  // Thread A2 visible again
+  EXPECT_TRUE(timeline_.CallGroupVisible()[3]);   // Process B visible
+  EXPECT_TRUE(timeline_.CallGroupVisible()[4]);   // Thread B1 visible
+
+  // Offsets should no longer be squashed.
+  EXPECT_GT(timeline_.CallGroupOffsets()[3], 0.0f);
+}
+
+TEST_F(RealTimelineImGuiFixture, ClickHideButtonOnCollapsedTrackHidesIt) {
+  FlameChartTimelineData data;
+  data.entry_levels = {0};
+  data.entry_total_times = {10.0};
+  data.entry_self_times = {10.0};
+  data.entry_start_times = {0.0};
+  data.entry_names = {"event"};
+
+  // Process A is collapsed, but has children.
+  data.groups = {
+      {Group::Type::kFlame, "Process A", "", 0, 0, false},
+      {Group::Type::kFlame, "Thread A1", "", 0, 1, true}
+  };
+  data.events_by_level = {{0}, {}};
+  timeline_.set_is_hide_tracks_enabled_for_test(true);
+  timeline_.SetTimelineData(data);
+
+  SimulateFrame();
+
+  ImGuiIO& io = ImGui::GetIO();
+  io.MousePos = ImVec2(timeline_.GetLabelWidth() - 10.0f, 107.0f);
+  SimulateFrame();
+
+  EXPECT_EQ(ImGui::GetMouseCursor(), ImGuiMouseCursor_Hand);
+
+  io.AddMouseButtonEvent(0, true);
+  SimulateFrame();
+  io.AddMouseButtonEvent(0, false);
+  SimulateFrame();
+
+  // Verify Process A became hidden
+  EXPECT_FALSE(timeline_.group_visible()[0]);
+  EXPECT_FALSE(timeline_.group_visible()[1]);
 }
 
 }  // namespace
