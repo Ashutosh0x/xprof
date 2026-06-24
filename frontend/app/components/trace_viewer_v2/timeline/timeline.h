@@ -220,6 +220,10 @@ class Timeline {
   void set_data_time_range(const TimeRange& range) { data_time_range_ = range; }
   const TimeRange& data_time_range() const { return data_time_range_; }
 
+  void set_is_hide_tracks_enabled_for_test(bool enabled) {
+    is_hide_tracks_enabled_for_test_ = enabled;
+  }
+
   void SetTimelineData(FlameChartTimelineData data);
   const FlameChartTimelineData& timeline_data() const { return timeline_data_; }
 
@@ -258,6 +262,8 @@ class Timeline {
     flow_category_filter_ = category_id;
   }
   void SetVisibleFlowCategories(const std::vector<int>& category_ids);
+
+  void HideTrack(const std::string& name);
 
   void Draw();
 
@@ -382,9 +388,16 @@ class Timeline {
   // visible) for a given group index. Decoupled from scroll-height specific
   // terms to allow general usage.
   int FindFirstVisibleAncestorIndex(int start_idx) const;
+  bool IsHideTracksEnabled() const;
 
   // Returns the cached group visibility array.
   const std::vector<bool>& group_visible() const { return group_visible_; }
+
+  // Returns the cached group offsets array.
+  const std::vector<Pixel>& group_offsets() const { return group_offsets_; }
+
+  // Returns the group index that contains the given level.
+  int GetGroupIndexForLevel(int level) const;
 
  private:
   // Applies snapping to selected time ranges for the given range.
@@ -402,6 +415,9 @@ class Timeline {
   // Emits mouse mode changed event to JS side.
   void EmitMouseModeChanged();
   void ShowBoundsNotification(const std::string& message);
+
+  void DrawHideIcon(ImDrawList* draw_list, Pixel center_x, Pixel center_y,
+                    Pixel kArrowSize, ImU32 icon_col, bool is_unhide = false);
 
   // Draws the timeline ruler UI (background, horizontal line, labels, ticks).
   void DrawRulerUI(const TickInfo& info, Pixel timeline_width);
@@ -425,6 +441,8 @@ class Timeline {
   void DrawCounterTrack(int group_index, const CounterData& counter_data,
                         double px_per_time_unit_val, const ImVec2& pos,
                         Pixel height);
+
+  void DrawHideButton(int group_index, Pixel height, bool is_unhide);
 
   void DrawGroupPreview(int group_index, double px_per_time_unit_val);
   void DrawFlameGroupPreview(int start_level, int end_level,
@@ -497,6 +515,23 @@ class Timeline {
   static constexpr ImGuiWindowFlags kTrackFlags =
       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
 
+  struct RenderItem {
+    enum class Type { kHeaderProcesses, kHeaderHidden, kGroup };
+    Type type;
+    int group_index = -1;
+    int nesting_depth = 0;
+  };
+
+  std::vector<RenderItem> render_items_;
+  Pixel GetItemTop(const RenderItem& item) const;
+  Pixel GetItemBottom(const RenderItem& item) const;
+  Pixel total_tracks_height_ = 0.0f;
+  Pixel header_processes_offset_ = 0.0f;
+  Pixel header_hidden_offset_ = 0.0f;
+  bool hidden_expanded_ = false;
+  bool processes_expanded_ = true;
+  bool is_hide_tracks_enabled_for_test_ = true;
+
   FlameChartTimelineData timeline_data_;
   std::vector<float> utilization_bins_;
 
@@ -516,8 +551,8 @@ class Timeline {
   // the top of the track area. Precalculated upon updates to the tree state.
   std::vector<Pixel> visible_level_offsets_;
   // Initialized to {0.0f} to represent the total height of 0 groups.
-  // This prevents memory access out of bounds when `group_offsets_.back()`
-  // is called during rendering before timeline_data_ has been fully loaded.
+  std::vector<Pixel> group_tops_ = {0.0f};
+  std::vector<Pixel> group_bottoms_ = {0.0f};
   std::vector<Pixel> group_offsets_ = {0.0f};
   // Stores whether each group is visible (not hidden by a collapsed parent).
   // Precalculated in UpdateLevelPositions.
@@ -616,6 +651,7 @@ class Timeline {
   RedrawCallback redraw_callback_;
   // Current color palette.
   ColorPalette& palette_;
+  absl::flat_hash_set<std::string> hidden_track_names_;
 };
 
 }  // namespace traceviewer

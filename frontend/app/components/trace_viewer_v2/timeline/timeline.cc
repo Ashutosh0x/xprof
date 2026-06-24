@@ -1,5 +1,17 @@
 #include "frontend/app/components/trace_viewer_v2/timeline/timeline.h"
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+
+EM_JS(bool, GetHideTracksFeatureFlagFromJS, (), {
+  if (window.getFeatureFlag) {
+    return window.getFeatureFlag("enable_hide_tracks");
+  }
+  return false;
+});
+#endif
+
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -187,16 +199,35 @@ void Timeline::UpdateLevelPositions(const FlameChartTimelineData& data) {
       ImGui::GetCurrentContext() ? ImGui::GetStyle().CellPadding.y : 0.0f;
   int hidden_nesting_level = std::numeric_limits<int>::max();
   Pixel hidden_group_center_y = 0.0f;
+  bool in_hidden_process = false;
+  bool has_visible_group = false;
 
   for (int group_index = 0; group_index < group_count; ++group_index) {
     const Group& group = data.groups[group_index];
 
-    if (group.nesting_level <= hidden_nesting_level) {
-      hidden_nesting_level = std::numeric_limits<int>::max();
+    if (group.nesting_level == kProcessNestingLevel) {
+      in_hidden_process = IsHideTracksEnabled() &&
+                          hidden_track_names_.contains(group.name);
     }
 
     const int next_group_start_level =
         GetNextGroupStartLevel(data, group_index);
+
+    if (in_hidden_process) {
+      new_group_offsets[group_index] = current_offset;
+      new_group_visible[group_index] = false;
+      for (int level = group.start_level; level < next_group_start_level;
+           ++level) {
+        if (level < level_count) {
+          new_visible_level_offsets[level] = current_offset;
+        }
+      }
+      continue;
+    }
+
+    if (group.nesting_level <= hidden_nesting_level) {
+      hidden_nesting_level = std::numeric_limits<int>::max();
+    }
 
     if (hidden_nesting_level != std::numeric_limits<int>::max()) {
       new_group_offsets[group_index] = current_offset;
@@ -210,13 +241,14 @@ void Timeline::UpdateLevelPositions(const FlameChartTimelineData& data) {
       continue;
     }
 
-    if (group_index > 0) {
+    if (has_visible_group) {
       current_offset += (group.nesting_level == kProcessNestingLevel)
                             ? kProcessTrackGap
                             : kThreadTrackGap;
     }
 
     new_group_offsets[group_index] = current_offset;
+    has_visible_group = true;
 
     const bool has_children =
         group_index + 1 < data.groups.size() &&
@@ -396,6 +428,7 @@ void Timeline::Draw() {
 
   for (int group_index = start_idx; group_index < end_idx; ++group_index) {
     if (!group_visible_[group_index]) continue;
+    const int original_group_index = group_index;
     Group& group = timeline_data_.groups[group_index];
     ImGui::PushID(group_index);
 
@@ -406,6 +439,10 @@ void Timeline::Draw() {
     ImDrawList* draw_list = ImGui::GetWindowDrawList();
 
     if (group.nesting_level == kProcessNestingLevel) {
+      if (IsHideTracksEnabled() && hidden_track_names_.contains(group.name)) {
+        ImGui::PopID();
+        continue;
+      }
       ImU32 bg_color =
           group.expanded
               ? palette_.GetColor(ColorPalette::Key::kExpandedHeader)
@@ -579,6 +616,16 @@ void Timeline::Draw() {
       }
     } else {
       DrawGroup(group_index, px_per_time_unit_val, scroll_y, window_height);
+    }
+    if (IsHideTracksEnabled()) {
+      if (group.nesting_level == kProcessNestingLevel) {
+        ImGui::SameLine();
+        const Pixel kArrowSize = ImGui::GetFontSize() * 0.7f;
+        ImGui::SetCursorPosX(tracks_start_pos.x + label_width_ -
+                            kSplitterOffset - kArrowSize);
+        const bool is_unhide_btn = hidden_track_names_.contains(group.name);
+        DrawHideButton(original_group_index, centereable_height, is_unhide_btn);
+      }
     }
     ImGui::PopID();
   }
@@ -985,6 +1032,24 @@ void Timeline::ExpandRelatedTracks(int event_index) {
     }
   }
 }
+
+int Timeline::GetGroupIndexForLevel(int level) const {
+  for (size_t i = 0; i < timeline_data_.groups.size(); ++i) {
+    int next_group_start_level = GetNextGroupStartLevel(timeline_data_, i);
+    if (level >= timeline_data_.groups[i].start_level &&
+        level < next_group_start_level) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+void Timeline::HideTrack(const std::string& name) {
+  hidden_track_names_.insert(name);
+  UpdateLevelPositions(timeline_data_);
+  if (redraw_callback_) redraw_callback_();
+}
+
 
 void Timeline::CalculateBezierControlPoints(float start_x, float start_y,
                                             float end_x, float end_y,
@@ -2064,6 +2129,13 @@ void Timeline::DrawSingleFlow(const FlowLine& flow, Pixel timeline_x_start,
     return;
   }
 
+  int source_group_idx = GetGroupIndexForLevel(flow.source_level);
+  int target_group_idx = GetGroupIndexForLevel(flow.target_level);
+  if (source_group_idx == -1 || target_group_idx == -1 ||
+      !group_visible_[source_group_idx] || !group_visible_[target_group_idx]) {
+    return;
+  }
+
   const Pixel start_y =
       timeline_y_start + visible_level_offsets_[flow.source_level];
   const Pixel end_y =
@@ -2322,6 +2394,80 @@ void Timeline::DrawDeleteButton(ImDrawList* draw_list, const ImVec2& button_pos,
     draw_list->AddLine(ImVec2(center.x - x_radius, center.y + x_radius),
                        ImVec2(center.x + x_radius, center.y - x_radius),
                        kWhiteColor);
+  }
+}
+
+void Timeline::DrawHideButton(int group_index, Pixel height, bool is_unhide) {
+  const Group& group = timeline_data_.groups[group_index];
+  ImGui::PushID(absl::StrCat("hide_", group_index).c_str());
+
+  // Use a smaller button size for the hide icon.
+  const Pixel kArrowSize = ImGui::GetFontSize() * 0.7f;
+  const Pixel kButtonHeight = height;
+  ImVec2 p = ImGui::GetCursorScreenPos();
+  Pixel center_y = p.y + kButtonHeight * 0.5f;
+  Pixel center_x = p.x + kArrowSize * 0.5f;
+
+  if (ImGui::InvisibleButton("##hide", ImVec2(kArrowSize, kButtonHeight))) {
+    if (is_unhide) {
+      hidden_track_names_.erase(group.name);
+    } else {
+      hidden_track_names_.insert(group.name);
+    }
+    UpdateLevelPositions(timeline_data_);
+    if (redraw_callback_) redraw_callback_();
+  }
+
+  ImDrawList* draw_list = ImGui::GetWindowDrawList();
+  ImU32 icon_col = ImGui::GetColorU32(ImGuiCol_Text);
+  if (ImGui::IsItemHovered()) {
+    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    icon_col = ImGui::GetColorU32(ImGuiCol_ButtonHovered);
+    ImGui::SetTooltip(is_unhide ? "Unhide track" : "Hide track");
+  }
+
+  DrawHideIcon(draw_list, center_x, center_y, kArrowSize, icon_col, is_unhide);
+
+  ImGui::PopID();
+}
+
+void Timeline::DrawHideIcon(ImDrawList* draw_list, Pixel center_x,
+                            Pixel center_y, Pixel kArrowSize, ImU32 icon_col,
+                            bool is_unhide)
+{
+  float r = kArrowSize * 0.5f;
+
+  // Curve approximation using segments
+  ImVec2 p0(center_x - r, center_y);
+  ImVec2 p1(center_x - r * 0.5f, center_y - r * 0.45f);
+  ImVec2 p2(center_x, center_y - r * 0.6f);
+  ImVec2 p3(center_x + r * 0.5f, center_y - r * 0.45f);
+  ImVec2 p4(center_x + r, center_y);
+
+  // Top eye curve
+  draw_list->AddLine(p0, p1, icon_col, 1.0f);
+  draw_list->AddLine(p1, p2, icon_col, 1.0f);
+  draw_list->AddLine(p2, p3, icon_col, 1.0f);
+  draw_list->AddLine(p3, p4, icon_col, 1.0f);
+
+  // Bottom eye curve
+  ImVec2 p5(center_x - r * 0.5f, center_y + r * 0.45f);
+  ImVec2 p6(center_x, center_y + r * 0.6f);
+  ImVec2 p7(center_x + r * 0.5f, center_y + r * 0.45f);
+
+  draw_list->AddLine(p0, p5, icon_col, 1.0f);
+  draw_list->AddLine(p5, p6, icon_col, 1.0f);
+  draw_list->AddLine(p6, p7, icon_col, 1.0f);
+  draw_list->AddLine(p7, p4, icon_col, 1.0f);
+
+  // Pupil (center)
+  draw_list->AddCircleFilled(ImVec2(center_x, center_y), r * 0.25f, icon_col);
+
+  // Slashed line for crossed eye (is_unhide means track is hidden)
+  if (is_unhide) {
+    draw_list->AddLine(ImVec2(center_x - r * 0.9f, center_y - r * 0.6f),
+                       ImVec2(center_x + r * 0.9f, center_y + r * 0.6f),
+                       icon_col, 1.0f);
   }
 }
 
@@ -3059,5 +3205,12 @@ void Timeline::DrawSelectionRectangle() {
   draw_list->AddRectFilled(rect.Min, rect.Max, color);
   draw_list->AddRect(rect.Min, rect.Max, border_color, 0.0f, 0, 2.0f);
 }
-
+bool Timeline::IsHideTracksEnabled() const {
+#ifdef __EMSCRIPTEN__
+  static bool enabled = GetHideTracksFeatureFlagFromJS();
+  return enabled;
+#else
+  return is_hide_tracks_enabled_for_test_;
+#endif
+}
 }  // namespace traceviewer
